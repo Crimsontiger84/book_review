@@ -45,6 +45,40 @@ def load_env_file():
         os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
 
 
+class NotionTemporaryError(RuntimeError):
+    """재시도 후에도 남은 노션 쪽 일시 장애(5xx·429·네트워크). 기존 데이터를 유지하고 조용히 넘긴다."""
+
+
+RETRY_WAITS = (5, 20, 60)  # 초. 최대 4회 시도, 총 대기 약 1.5분
+
+
+def _open_json(req, timeout: int) -> dict:
+    """노션 요청 1건. 일시 장애는 간격을 늘려 재시도하고, 401/403/404 같은 진짜 오류는 바로 올린다."""
+    import time
+    last = None
+    for attempt in range(len(RETRY_WAITS) + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            if e.code != 429 and e.code < 500:
+                raise
+            last = e
+            wait = RETRY_WAITS[min(attempt, len(RETRY_WAITS) - 1)]
+            if e.code == 429:
+                try:
+                    wait = max(wait, int(e.headers.get("Retry-After", 0)))
+                except (TypeError, ValueError):
+                    pass
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            last = e
+            wait = RETRY_WAITS[min(attempt, len(RETRY_WAITS) - 1)]
+        if attempt < len(RETRY_WAITS):
+            print(f"⚠️ 노션 일시 오류({last}) — {wait}초 후 재시도 {attempt + 1}/{len(RETRY_WAITS)}", flush=True)
+            time.sleep(wait)
+    raise NotionTemporaryError(f"노션 API 일시 장애가 계속됨: {last}")
+
+
 def notion_get(url: str, token: str) -> dict:
     """Strict Read-Only: Notion API GET 요청만 수행"""
     req = urllib.request.Request(
@@ -56,8 +90,7 @@ def notion_get(url: str, token: str) -> dict:
             "Content-Type": "application/json",
         },
     )
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    return _open_json(req, timeout=20)
 
 
 def notion_query_database(database_id: str, token: str) -> list:
@@ -84,11 +117,10 @@ def notion_query_database(database_id: str, token: str) -> list:
                 "Content-Type": "application/json",
             },
         )
-        with urllib.request.urlopen(req, timeout=25) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            results.extend(data.get("results", []))
-            has_more = data.get("has_more", False)
-            next_cursor = data.get("next_cursor")
+        data = _open_json(req, timeout=25)
+        results.extend(data.get("results", []))
+        has_more = data.get("has_more", False)
+        next_cursor = data.get("next_cursor")
 
     return results
 
@@ -110,10 +142,7 @@ def fetch_page_body_readonly(page_id: str, token: str, depth: int = 0) -> str:
         url = f"https://api.notion.com/v1/blocks/{page_id}/children?page_size=100"
         if next_cursor:
             url += f"&start_cursor={next_cursor}"
-        try:
-            data = notion_get(url, token)
-        except Exception:
-            break
+        data = notion_get(url, token)  # 실패 시 예외 → 이번 동기화를 건너뛰고 기존 데이터 유지(잘린 본문 배포 방지)
         blocks.extend(data.get("results", []))
         has_more = data.get("has_more", False)
         next_cursor = data.get("next_cursor")
@@ -277,7 +306,7 @@ def sync_from_notion_readonly() -> dict:
 
     pages = notion_query_database(database_id, token)
     from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(max_workers=8) as executor:
+    with ThreadPoolExecutor(max_workers=3) as executor:
         raw_books = list(executor.map(lambda p: parse_notion_page(p, existing_map, token, fetch_body=True), pages))
     # 빈 행(제목 없음 & 저자 미상 & 완료일 없음) 제외
     books = [
@@ -409,7 +438,10 @@ class StrictReadOnlyHandler(SimpleHTTPRequestHandler):
                 except Exception:
                     pass
             if not body_text and token:
-                body_text = fetch_page_body_readonly(book_id, token)
+                try:
+                    body_text = fetch_page_body_readonly(book_id, token)
+                except Exception:
+                    body_text = ""
 
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -435,7 +467,12 @@ def main():
         print(f"🔒 [Strict Read-Only Server] http://localhost:{args.port} 실행 중 (Notion 쓰기 원천 차단됨)")
         server.serve_forever()
     else:
-        payload = sync_from_notion_readonly()
+        try:
+            payload = sync_from_notion_readonly()
+        except NotionTemporaryError as e:
+            # 노션 쪽 일시 장애: 기존 데이터를 그대로 두고 성공으로 끝낸다(실패 메일 없음). 다음 회차에 자동 재동기화.
+            print(f"::warning::{e} — 이번 동기화는 건너뛰고 기존 데이터를 유지합니다.")
+            return
         print(
             f"✅ [Read-Only Sync 완료] '{payload['databaseTitle']}' 총 {len(payload['books'])}권 동기화됨 ({payload['syncedAt']})"
         )
