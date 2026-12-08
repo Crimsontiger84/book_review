@@ -1,9 +1,9 @@
 name: Daily Notion Read-Only Sync (Every Day 07:00 KST)
 
 on:
-  # 매일 아침 7시(한국 시간 KST = UTC 22:00) 자동 일배치 동기화 실행
+  # 매일 아침 7시 전후(KST) 자동 동기화. 정각(:00)은 GitHub 예약이 몰려 수 시간씩 밀리므로 06:37 KST(UTC 21:37)로 비켜 둔다
   schedule:
-    - cron: '0 22 * * *'
+    - cron: '37 21 * * *'
   # 필요 시 언제든 즉시 실행할 수 있는 수동 트리거도 함께 유지
   workflow_dispatch:
     inputs:
@@ -17,15 +17,21 @@ permissions:
   pages: write
   id-token: write
 
+# 수동 실행과 예약 실행이 겹치면 하나만 돌린다
+concurrency:
+  group: notion-sync
+  cancel-in-progress: false
+
 jobs:
   sync-notion-readonly:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: 📥 Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: 🐍 Setup Python 3.11
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.11'
 
